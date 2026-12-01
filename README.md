@@ -11,7 +11,7 @@ Set a time window, and products in selected categories automatically become purc
 - Immediate actions to make products purchasable/unpurchasable without changing the schedule
 - Status dashboard showing current state, next scheduled events, and last job run
 - LiteSpeed Cache integration with targeted purging
-- Optional logging with secure log file download
+- Optional logging, stored in the database (never in a web-reachable file), downloadable by administrators only
 
 ## Requirements
 
@@ -37,11 +37,42 @@ Products in those categories will:
 
 Use **Immediate Actions** to manually toggle purchasability without changing your schedule.
 
+### Enforcement options
+
+- **Keep products unpurchasable before the window starts** (default: off). When ticked, saving a future window closes the products straight away, and they open at the start time. When unticked, products keep their current state until the start time.
+- **Also close products added to these categories after the window has ended** (default: on). This covers products that are moved into a selected category, or published, after the end time. A product you reopen with **Make Purchasable Now** stays open.
+
+The plugin only ever *closes* products. "Purchasable" means "don't block": WooCommerce's own checks still apply, so private, draft and unpriced products are never made buyable.
+
 ## LiteSpeed Cache Note
 
-LiteSpeed Object Cache using Memcached has produced inconsistent frontend cache invalidation. Redis (via LiteSpeed Object Cache) works more reliably.
+Earlier versions appeared to work with Redis but not with Memcached. The actual causes, found by the test suite in `tests/`:
 
-**Recommendation:** Use Redis instead of Memcached for the object cache backend.
+1. When the start/end event ran inside WP-Cron, LSCache had to queue the purge until the next request that reached PHP. On a page-cached site that could be hours away, so shoppers kept seeing a stale **Add to cart** button. The plugin now delivers the queued purge immediately.
+2. The plugin flushed the entire object cache on every event (`litespeed_purge_all_object`). With Redis or Memcached this also deleted WP-Cron's lock, so any other due events (for example the end event) were skipped. That flush has been removed.
+3. With an external object cache, the cached product list was never invalidated. It is now keyed by a generation number.
+
+## Tests
+
+Automated integration tests (OpenLiteSpeed + LSCache + WooCommerce, with no object cache, Redis and Memcached) live in `tests/`; see [tests/README.md](tests/README.md). Only Docker is required:
+
+```bash
+tests/run.sh                         # full suite
+tests/realtime.sh memcached mixed    # real-clock timer test
+```
+
+## Scheduling reliability
+
+WP-Cron only runs when a request reaches PHP. With LiteSpeed page caching, anonymous visitors are served from cache, so on quiet sites the start and end events can be late. For exact timing, run a real system cron and disable the traffic-triggered one:
+
+```
+# wp-config.php
+define( 'DISABLE_WP_CRON', true );
+# crontab
+* * * * * cd /path/to/wordpress && wp cron event run --due-now >/dev/null 2>&1
+```
+
+If an event is missed anyway, the next uncached request (admin, cart, checkout, add-to-cart, Woo AJAX) applies the overdue state, so a sale cannot be completed after the window ends.
 
 ## Test Script
 

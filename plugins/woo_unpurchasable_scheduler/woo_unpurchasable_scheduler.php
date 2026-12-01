@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WooWindow
  * Description: Schedule when WooCommerce products are purchasable by category. Set a time window, and products automatically become purchasable/unpurchasable. Includes LiteSpeed Cache purging.
- * Version: 1.10
+ * Version: 1.11
  * Author: FrankenBubble
  * Text Domain: scheduled-purchasable
  * Requires at least: 5.0
@@ -158,6 +158,14 @@ function spp_settings_init() {
     );
 
     add_settings_field(
+        'spp_enforcement',
+        __( 'Enforcement', 'scheduled-purchasable' ),
+        'spp_enforcement_render',
+        'spp_settings_group',
+        'spp_settings_section'
+    );
+
+    add_settings_field(
         'spp_enable_logging',
         __( 'Enable Logging', 'scheduled-purchasable' ),
         'spp_enable_logging_render',
@@ -174,8 +182,16 @@ function spp_settings_validate( $input ) {
     $start_value = isset( $input['spp_start_datetime'] ) ? sanitize_text_field( $input['spp_start_datetime'] ) : '';
     $end_value   = isset( $input['spp_end_datetime'] ) ? sanitize_text_field( $input['spp_end_datetime'] ) : '';
 
-    $start_dt = '' !== $start_value ? DateTime::createFromFormat( 'Y-m-d\TH:i', $start_value, $timezone ) : false;
-    $end_dt   = '' !== $end_value ? DateTime::createFromFormat( 'Y-m-d\TH:i', $end_value, $timezone ) : false;
+    $start_dt = '' !== $start_value ? DateTime::createFromFormat( '!Y-m-d\TH:i', $start_value, $timezone ) : false;
+    $end_dt   = '' !== $end_value ? DateTime::createFromFormat( '!Y-m-d\TH:i', $end_value, $timezone ) : false;
+
+    // Reject values PHP would silently roll over (e.g. 2026-13-45T99:99).
+    if ( $start_dt && $start_dt->format( 'Y-m-d\TH:i' ) !== $start_value ) {
+        $start_dt = false;
+    }
+    if ( $end_dt && $end_dt->format( 'Y-m-d\TH:i' ) !== $end_value ) {
+        $end_dt = false;
+    }
 
     if ( ! $start_dt || ! $end_dt ) {
         add_settings_error( 'spp_messages', 'spp_message', __( 'Invalid start or end date.', 'scheduled-purchasable' ), 'error' );
@@ -199,6 +215,10 @@ function spp_settings_validate( $input ) {
 
     // Validate logging option
     $validated['spp_enable_logging'] = isset( $input['spp_enable_logging'] ) ? 1 : 0;
+
+    // Enforcement options (checkboxes: absent means unticked).
+    $validated['spp_enforce_before_window'] = ! empty( $input['spp_enforce_before_window'] ) ? 1 : 0;
+    $validated['spp_close_late_products']   = ! empty( $input['spp_close_late_products'] ) ? 1 : 0;
 
     return $validated;
 }
@@ -390,24 +410,14 @@ function spp_get_enforced_state_counts( $category_ids ) {
         'unset'         => 0,
     );
 
-    foreach ( $products as $product_id ) {
-        $status_raw = get_post_meta( (int) $product_id, '_spp_purchasable_status', true );
-
-        if ( '' === $status_raw || null === $status_raw ) {
-            $counts['unset']++;
-            continue;
-        }
-
-        $status = strtolower( (string) $status_raw );
-
+    foreach ( spp_get_status_map( $products ) as $status ) {
         if ( in_array( $status, array( 'true', 'yes', '1' ), true ) ) {
             $counts['purchasable']++;
         } elseif ( in_array( $status, array( 'false', 'no', '0' ), true ) ) {
             $counts['unpurchasable']++;
-        } else {
-            $counts['unset']++;
         }
     }
+    $counts['unset'] = $counts['total'] - $counts['purchasable'] - $counts['unpurchasable'];
 
     return $counts;
 }
@@ -429,8 +439,8 @@ function spp_get_schedule_snapshot() {
         : array();
     $state_counts        = spp_get_enforced_state_counts( $selected_categories );
 
-    $start_dt = '' !== $start_raw ? DateTime::createFromFormat( 'Y-m-d\TH:i', $start_raw, $timezone ) : false;
-    $end_dt   = '' !== $end_raw ? DateTime::createFromFormat( 'Y-m-d\TH:i', $end_raw, $timezone ) : false;
+    $start_dt = '' !== $start_raw ? DateTime::createFromFormat( '!Y-m-d\TH:i', $start_raw, $timezone ) : false;
+    $end_dt   = '' !== $end_raw ? DateTime::createFromFormat( '!Y-m-d\TH:i', $end_raw, $timezone ) : false;
 
     $start_ts = $start_dt ? $start_dt->getTimestamp() : null;
     $end_ts   = $end_dt ? $end_dt->getTimestamp() : null;
@@ -450,6 +460,43 @@ function spp_get_schedule_snapshot() {
         'selected_categories'  => $selected_categories,
         'state_counts'         => $state_counts,
     );
+}
+
+/**
+ * Keep in-scope products unpurchasable before the window starts? Default: off.
+ */
+function spp_opt_enforce_before( $options = null ) {
+    $options = null === $options ? spp_get_settings() : $options;
+    return ! empty( $options['spp_enforce_before_window'] );
+}
+
+/**
+ * Close products that join a scoped category (or get published) after the window
+ * has ended? Default: on (also for settings saved before this option existed).
+ */
+function spp_opt_close_late( $options = null ) {
+    $options = null === $options ? spp_get_settings() : $options;
+    return ! isset( $options['spp_close_late_products'] ) || ! empty( $options['spp_close_late_products'] );
+}
+
+function spp_enforcement_render() {
+    $options = spp_get_settings();
+    ?>
+    <label>
+        <input type="checkbox" id="spp_enforce_before_window" name="spp_settings[spp_enforce_before_window]" value="1" <?php checked( spp_opt_enforce_before( $options ) ); ?>>
+        <?php esc_html_e( 'Keep products unpurchasable before the window starts', 'scheduled-purchasable' ); ?>
+    </label>
+    <p class="description" style="margin: 0 0 8px 24px;">
+        <?php esc_html_e( 'When ticked, products in the selected categories are made unpurchasable as soon as a future window is saved, and open at the start time. When unticked, they keep their current state until the start time.', 'scheduled-purchasable' ); ?>
+    </p>
+    <label>
+        <input type="checkbox" id="spp_close_late_products" name="spp_settings[spp_close_late_products]" value="1" <?php checked( spp_opt_close_late( $options ) ); ?>>
+        <?php esc_html_e( 'Also close products added to these categories after the window has ended', 'scheduled-purchasable' ); ?>
+    </label>
+    <p class="description" style="margin: 0 0 0 24px;">
+        <?php esc_html_e( 'Covers products moved into a selected category, or published, after the end time. Products you open with "Make Purchasable Now" stay open.', 'scheduled-purchasable' ); ?>
+    </p>
+    <?php
 }
 
 function spp_enable_logging_render() {
@@ -484,8 +531,7 @@ function spp_options_page() {
         ? array_map( 'absint', $options['spp_categories'] )
         : array();
     $schedule            = spp_get_schedule_snapshot();
-    $log_file            = spp_get_log_file_path();
-    $log_exists          = $logging_enabled && is_string( $log_file ) && '' !== $log_file && file_exists( $log_file );
+    $log_count           = spp_log_count();
 
     ?>
     <div class="wrap">
@@ -610,19 +656,28 @@ function spp_options_page() {
     </p>
     <p>
         <?php
-        echo esc_html__( 'Log file:', 'scheduled-purchasable' ) . ' ';
-        if ( $log_exists ) {
-            $download_url = wp_nonce_url(
-                admin_url( 'admin-post.php?action=spp_download_log' ),
-                'spp_download_log'
-            );
-            echo esc_html__( 'Available', 'scheduled-purchasable' ) . ' ';
-            echo '<a class="button button-secondary" href="' . esc_url( $download_url ) . '">' . esc_html__( 'Download Log', 'scheduled-purchasable' ) . '</a>';
+        echo esc_html__( 'Log:', 'scheduled-purchasable' ) . ' ';
+        if ( $log_count > 0 ) {
+            $download_url = wp_nonce_url( admin_url( 'admin-post.php?action=spp_download_log' ), 'spp_download_log' );
+            $clear_url    = wp_nonce_url( admin_url( 'admin-post.php?action=spp_clear_log' ), 'spp_clear_log' );
+            echo esc_html(
+                sprintf(
+                    /* translators: %d: number of log entries */
+                    _n( '%d entry', '%d entries', $log_count, 'scheduled-purchasable' ),
+                    $log_count
+                )
+            ) . ' ';
+            echo '<a class="button button-secondary" href="' . esc_url( $download_url ) . '">' . esc_html__( 'Download Log', 'scheduled-purchasable' ) . '</a> ';
+            echo '<a class="button button-link-delete" href="' . esc_url( $clear_url ) . '" onclick="return confirm(\'' . esc_js( __( 'Delete all log entries?', 'scheduled-purchasable' ) ) . '\');">' . esc_html__( 'Clear Log', 'scheduled-purchasable' ) . '</a>';
+            if ( ! $logging_enabled ) {
+                echo ' <span class="description">' . esc_html__( '(logging is currently disabled)', 'scheduled-purchasable' ) . '</span>';
+            }
         } elseif ( $logging_enabled ) {
-            echo esc_html__( 'Logging is enabled but no log file was found yet.', 'scheduled-purchasable' );
+            echo esc_html__( 'Logging is enabled; no entries yet.', 'scheduled-purchasable' );
         } else {
             echo esc_html__( 'Logging is disabled.', 'scheduled-purchasable' );
         }
+        echo '<br><span class="description">' . esc_html__( 'Stored in the database (not a file), so it can only be read here by administrators.', 'scheduled-purchasable' ) . '</span>';
         ?>
     </p>
     <hr>
@@ -796,31 +851,387 @@ function spp_make_products_purchasable_or_unpurchasable( $purchasable, $category
 
     if ( ! empty( $category_ids ) ) {
         $products = spp_get_products_by_categories( $category_ids );
+        $status   = $purchasable ? 'yes' : 'no';
+        $current  = spp_get_status_map( $products );
+        $changed  = array();
 
         foreach ( $products as $product_id ) {
-            // Use WooCommerce-style values but keep backward compatibility in the reader.
-            $status = $purchasable ? 'yes' : 'no';
+            if ( isset( $current[ $product_id ] ) && $current[ $product_id ] === $status ) {
+                continue; // Already in the target state: no write, no purge.
+            }
             update_post_meta( $product_id, '_spp_purchasable_status', $status );
-            $action = $purchasable ? 'purchasable' : 'unpurchasable';
-            spp_custom_log( 'Product ID ' . $product_id . ' set to ' . $action . '.' );
+            $changed[] = $product_id;
         }
 
-        // Purge LSCache in a targeted way so scheduled changes are visible immediately.
-        spp_purge_litespeed_cache_targeted( $products, $category_ids );
+        spp_custom_log(
+            sprintf(
+                'Set %d of %d products to %s (%s).',
+                count( $changed ),
+                count( $products ),
+                $purchasable ? 'purchasable' : 'unpurchasable',
+                (string) $context
+            )
+        );
+
+        // Manual actions purge everything in scope (the admin may be fixing a
+        // stale page); scheduled runs only purge what actually changed.
+        $to_purge = ( 'manual' === $context ) ? $products : $changed;
+        if ( ! empty( $to_purge ) ) {
+            spp_purge_litespeed_cache_targeted( $to_purge, $category_ids );
+        }
         spp_record_last_run( (bool) $purchasable, (string) $context, $category_ids, count( $products ) );
+    }
+}
+
+/**
+ * Current _spp_purchasable_status for many products in a few queries.
+ *
+ * @param int[] $product_ids Product IDs.
+ * @return array<int,string> product_id => meta value (only products that have one).
+ */
+function spp_get_status_map( $product_ids ) {
+    global $wpdb;
+    $map = array();
+    foreach ( array_chunk( array_map( 'intval', (array) $product_ids ), 1000 ) as $chunk ) {
+        if ( empty( $chunk ) ) {
+            continue;
+        }
+        $ids = implode( ',', $chunk ); // ints only.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        $rows = $wpdb->get_results( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_spp_purchasable_status' AND post_id IN ({$ids})" );
+        foreach ( (array) $rows as $row ) {
+            $map[ (int) $row->post_id ] = strtolower( (string) $row->meta_value );
+        }
+    }
+    return $map;
+}
+
+/**
+ * Apply the product state a window phase dictates, and remember it so a missed
+ * cron event can be detected and caught up by spp_reconcile().
+ *
+ * @param string $phase   'before' | 'inside' | 'after'
+ * @param string $context Context for the last-run record.
+ * @return void
+ */
+function spp_apply_phase( $phase, $context ) {
+    // Serialise with other cron runs / reconciles. Wait up to 30s: a scheduled
+    // event should still run (it is idempotent) even if the lock is stuck.
+    $locked = spp_acquire_lock( 30 );
+    if ( 'inside' === $phase ) {
+        spp_make_products_purchasable_or_unpurchasable( true, null, $context );
+    } elseif ( 'after' === $phase ) {
+        spp_make_products_purchasable_or_unpurchasable( false, null, $context );
+    } elseif ( 'before' === $phase && spp_opt_enforce_before() ) {
+        spp_make_products_purchasable_or_unpurchasable( false, null, $context );
+    }
+    spp_record_applied_phase( $phase );
+    if ( $locked ) {
+        spp_release_lock();
+    }
+}
+
+/**
+ * MySQL named lock: atomic across processes, released automatically if the
+ * process dies, and re-entrant within one connection (MySQL 5.7+/MariaDB).
+ */
+function spp_acquire_lock( $wait_seconds = 0 ) {
+    global $wpdb;
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+    return '1' === (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', spp_lock_name(), (int) $wait_seconds ) );
+}
+
+function spp_release_lock() {
+    global $wpdb;
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+    $wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', spp_lock_name() ) );
+}
+
+function spp_lock_name() {
+    global $wpdb;
+    return substr( DB_NAME . '.' . $wpdb->prefix . 'spp_apply', 0, 64 );
+}
+
+/**
+ * Read the applied-phase record straight from the DB (bypassing any cached
+ * copy another process may have just superseded).
+ */
+function spp_read_applied_state_fresh() {
+    global $wpdb;
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+    $raw = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", 'spp_applied_state' ) );
+    return null === $raw ? null : maybe_unserialize( $raw );
+}
+
+/**
+ * Undo "before window" enforcement: remove the closed state we set on in-scope
+ * products so they fall back to their normal WooCommerce purchasability.
+ */
+function spp_release_before_window_state() {
+    $options = spp_get_settings();
+    $cats    = isset( $options['spp_categories'] ) ? array_filter( array_map( 'absint', (array) $options['spp_categories'] ) ) : array();
+    if ( empty( $cats ) ) {
+        return;
+    }
+    $products = spp_get_products_by_categories( $cats );
+    foreach ( $products as $product_id ) {
+        delete_post_meta( (int) $product_id, '_spp_purchasable_status', 'no' );
+    }
+    spp_purge_litespeed_cache_targeted( $products, $cats );
+    spp_custom_log( 'Before-window enforcement turned off; released ' . count( $products ) . ' products.' );
+}
+
+/**
+ * Parse the configured window into timestamps.
+ *
+ * @param array|null $options Settings array (defaults to saved settings).
+ * @return array{0:int,1:int}|null [start_ts, end_ts] or null when not configured.
+ */
+function spp_get_window( $options = null ) {
+    if ( null === $options ) {
+        $options = spp_get_settings();
+    }
+    $start_raw = isset( $options['spp_start_datetime'] ) ? (string) $options['spp_start_datetime'] : '';
+    $end_raw   = isset( $options['spp_end_datetime'] ) ? (string) $options['spp_end_datetime'] : '';
+    if ( '' === $start_raw || '' === $end_raw ) {
+        return null;
+    }
+    $tz    = wp_timezone();
+    $start = DateTime::createFromFormat( '!Y-m-d\TH:i', $start_raw, $tz );
+    $end   = DateTime::createFromFormat( '!Y-m-d\TH:i', $end_raw, $tz );
+    if ( ! $start || ! $end ) {
+        return null;
+    }
+    return array( $start->getTimestamp(), $end->getTimestamp() );
+}
+
+/**
+ * Which phase of the window are we in right now?
+ *
+ * @return string 'none' | 'before' | 'inside' | 'after'
+ */
+function spp_get_current_phase( $options = null ) {
+    $window = spp_get_window( $options );
+    if ( null === $window ) {
+        return 'none';
+    }
+    $now = time();
+    if ( $now < $window[0] ) {
+        return 'before';
+    }
+    return ( $now < $window[1] ) ? 'inside' : 'after';
+}
+
+/**
+ * Identify the window so the applied-phase record resets when dates change.
+ */
+function spp_window_key( $options = null ) {
+    $window = spp_get_window( $options );
+    return null === $window ? '' : $window[0] . '-' . $window[1];
+}
+
+function spp_record_applied_phase( $phase ) {
+    update_option(
+        'spp_applied_state',
+        array(
+            'window' => spp_window_key(),
+            'phase'  => (string) $phase,
+        ),
+        true
+    );
+}
+
+/**
+ * Catch up on a missed start/end event.
+ *
+ * WP-Cron only runs when a request reaches PHP. With a full-page cache
+ * (LiteSpeed) anonymous visitors are served from cache, so the end event can
+ * be hours late. Any uncached request (admin, cart, checkout, add-to-cart,
+ * Woo AJAX) runs this cheap check and applies the phase if it was missed.
+ *
+ * @return bool Whether a state change was applied.
+ */
+function spp_reconcile() {
+    static $done = false;
+    // Inside WP-Cron the due start/end event itself is about to run; let it.
+    if ( $done || ! spp_is_woocommerce_active() || wp_doing_cron() ) {
+        return false;
+    }
+    $done = true;
+
+    $phase = spp_get_current_phase();
+    if ( 'none' === $phase || ( 'before' === $phase && ! spp_opt_enforce_before() ) ) {
+        return false;
+    }
+
+    $applied = get_option( 'spp_applied_state', null );
+    if ( ! is_array( $applied ) ) {
+        // First run after upgrading: assume the current state is correct rather
+        // than overwriting any manual overrides.
+        spp_record_applied_phase( $phase );
+        return false;
+    }
+
+    $key = spp_window_key();
+    if ( isset( $applied['window'], $applied['phase'] ) && $applied['window'] === $key && $applied['phase'] === $phase ) {
+        return false;
+    }
+
+    // Something needs doing. Only one process may do it: concurrent shopper
+    // requests (and our own LSCache loopback) just skip if the lock is taken.
+    if ( ! spp_acquire_lock( 0 ) ) {
+        return false;
+    }
+    $applied = spp_read_applied_state_fresh();
+    if ( is_array( $applied ) && isset( $applied['window'], $applied['phase'] ) && $applied['window'] === $key && $applied['phase'] === $phase ) {
+        spp_release_lock();
+        return false; // Another process finished it while we waited.
+    }
+
+    spp_custom_log( 'Reconcile: window phase is "' . $phase . '" but it was not applied (missed cron event); applying now.' );
+    spp_apply_phase( $phase, 'reconcile' );
+    if ( 'after' === $phase ) {
+        wp_clear_scheduled_hook( 'spp_make_products_purchasable' );
+        wp_clear_scheduled_hook( 'spp_make_products_unpurchasable' );
+    } elseif ( 'inside' === $phase ) {
+        wp_clear_scheduled_hook( 'spp_make_products_purchasable' );
+    }
+    spp_release_lock();
+    return true;
+}
+add_action( 'init', 'spp_reconcile', 20 );
+
+/**
+ * (Re)create the cron events for the saved window without changing product state.
+ */
+function spp_sync_cron_events() {
+    wp_clear_scheduled_hook( 'spp_make_products_purchasable' );
+    wp_clear_scheduled_hook( 'spp_make_products_unpurchasable' );
+    $window = spp_get_window();
+    if ( null === $window ) {
+        return;
+    }
+    $now = time();
+    if ( $window[0] > $now ) {
+        wp_schedule_single_event( $window[0], 'spp_make_products_purchasable' );
+    }
+    if ( $window[1] > $now ) {
+        wp_schedule_single_event( $window[1], 'spp_make_products_unpurchasable' );
     }
 }
 
 // Consolidated settings-update hook.
 add_action( 'update_option_spp_settings', 'spp_on_settings_update', 10, 2 );
+// update_option() calls add_option() (and fires add_option_* instead) the very
+// first time the settings are saved, so listen for that too.
+add_action( 'add_option_spp_settings', 'spp_on_settings_add', 10, 2 );
 add_action( 'admin_post_spp_download_log', 'spp_handle_log_download' );
+
+function spp_on_settings_add( $option, $value ) {
+    spp_on_settings_update( array(), $value );
+}
 
 function spp_on_settings_update( $old_value, $new_value ) {
     spp_reset_settings_cache();
-    spp_clear_product_transients();
+    spp_clear_product_transients( true );
     spp_custom_log( 'Cleared product transients after settings update.' );
     spp_cleanup_meta_on_settings_update( $old_value, $new_value );
     spp_schedule_events( $old_value, $new_value );
+    spp_apply_phase_to_added_categories( $old_value, $new_value );
+    spp_on_enforce_before_toggle( $old_value, $new_value );
+    spp_on_close_late_toggle( $old_value, $new_value );
+}
+
+/**
+ * Changing "Also close products added after the window has ended" flips, at
+ * render time, products that carry no explicit status. Nothing is written for
+ * them, so purge their cached pages here or LSCache keeps serving the old state.
+ */
+function spp_on_close_late_toggle( $old_value, $new_value ) {
+    $old_on = spp_opt_close_late( is_array( $old_value ) ? $old_value : array() );
+    $new_on = spp_opt_close_late( $new_value );
+    if ( $old_on === $new_on || 'after' !== spp_get_current_phase( $new_value ) ) {
+        return;
+    }
+    $cats = isset( $new_value['spp_categories'] ) ? array_filter( array_map( 'absint', (array) $new_value['spp_categories'] ) ) : array();
+    if ( empty( $cats ) ) {
+        return;
+    }
+    $products = spp_get_products_by_categories( $cats );
+    $status   = spp_get_status_map( $products );
+    $affected = array();
+    foreach ( $products as $product_id ) {
+        if ( ! isset( $status[ (int) $product_id ] ) || '' === $status[ (int) $product_id ] ) {
+            $affected[] = (int) $product_id;
+        }
+    }
+    if ( empty( $affected ) ) {
+        return;
+    }
+    spp_purge_litespeed_cache_targeted( $affected, $cats );
+    spp_custom_log( sprintf( 'Close-late option turned %s; purged %d products without an explicit status.', $new_on ? 'on' : 'off', count( $affected ) ) );
+}
+
+/**
+ * Ticking/unticking "Keep products unpurchasable before the window starts"
+ * while the window is still in the future takes effect immediately.
+ */
+function spp_on_enforce_before_toggle( $old_value, $new_value ) {
+    $old_on = spp_opt_enforce_before( is_array( $old_value ) ? $old_value : array() );
+    $new_on = spp_opt_enforce_before( $new_value );
+    if ( $old_on === $new_on || 'before' !== spp_get_current_phase( $new_value ) ) {
+        return;
+    }
+    $old_start = isset( $old_value['spp_start_datetime'] ) ? (string) $old_value['spp_start_datetime'] : '';
+    $old_end   = isset( $old_value['spp_end_datetime'] ) ? (string) $old_value['spp_end_datetime'] : '';
+    if ( $new_on && ( $old_start !== $new_value['spp_start_datetime'] || $old_end !== $new_value['spp_end_datetime'] ) ) {
+        return; // spp_schedule_events() already applied the before-window state.
+    }
+    if ( $new_on ) {
+        spp_apply_phase( 'before', 'schedule' );
+    } else {
+        spp_release_before_window_state();
+        spp_record_applied_phase( 'before' );
+    }
+}
+
+/**
+ * When categories are added to the scope while the dates stay the same, give
+ * the newly covered products the state the window currently dictates.
+ */
+function spp_apply_phase_to_added_categories( $old_value, $new_value ) {
+    $old_start = isset( $old_value['spp_start_datetime'] ) ? (string) $old_value['spp_start_datetime'] : '';
+    $old_end   = isset( $old_value['spp_end_datetime'] ) ? (string) $old_value['spp_end_datetime'] : '';
+    $new_start = isset( $new_value['spp_start_datetime'] ) ? (string) $new_value['spp_start_datetime'] : '';
+    $new_end   = isset( $new_value['spp_end_datetime'] ) ? (string) $new_value['spp_end_datetime'] : '';
+    if ( $old_start !== $new_start || $old_end !== $new_end ) {
+        return; // spp_schedule_events() already applied the state to the whole scope.
+    }
+
+    $phase = spp_get_current_phase( $new_value );
+    if ( 'inside' !== $phase && 'after' !== $phase && ! ( 'before' === $phase && spp_opt_enforce_before( $new_value ) ) ) {
+        return;
+    }
+
+    $old_cats = isset( $old_value['spp_categories'] ) ? array_filter( array_map( 'absint', (array) $old_value['spp_categories'] ) ) : array();
+    $new_cats = isset( $new_value['spp_categories'] ) ? array_filter( array_map( 'absint', (array) $new_value['spp_categories'] ) ) : array();
+    $added    = array_values( array_diff( $new_cats, $old_cats ) );
+    if ( empty( $added ) ) {
+        return;
+    }
+
+    $old_products = empty( $old_cats ) ? array() : spp_get_products_by_categories( $old_cats );
+    $new_products = array_values( array_diff( spp_get_products_by_categories( $added ), $old_products ) );
+    if ( empty( $new_products ) ) {
+        return;
+    }
+
+    $status = ( 'inside' === $phase ) ? 'yes' : 'no';
+    foreach ( $new_products as $product_id ) {
+        update_post_meta( (int) $product_id, '_spp_purchasable_status', $status );
+    }
+    spp_purge_litespeed_cache_targeted( $new_products, $added );
+    spp_custom_log( 'Applied "' . $phase . '" state to ' . count( $new_products ) . ' products in newly added categories.' );
 }
 
 /**
@@ -830,23 +1241,48 @@ function spp_on_settings_update( $old_value, $new_value ) {
  */
 function spp_handle_log_download() {
     if ( ! current_user_can( 'manage_options' ) ) {
-        wp_die( esc_html__( 'You do not have permission to download this log.', 'scheduled-purchasable' ) );
+        wp_die( esc_html__( 'You do not have permission to download this log.', 'scheduled-purchasable' ), 403 );
     }
 
     check_admin_referer( 'spp_download_log' );
 
-    $log_file = spp_get_log_file_path();
-
-    if ( ! is_string( $log_file ) || '' === $log_file || ! file_exists( $log_file ) ) {
-        wp_die( esc_html__( 'Log file not found.', 'scheduled-purchasable' ) );
+    if ( spp_log_count() < 1 ) {
+        wp_die( esc_html__( 'The log is empty.', 'scheduled-purchasable' ) );
     }
 
+    while ( ob_get_level() > 0 ) {
+        ob_end_clean();
+    }
     nocache_headers();
     header( 'Content-Type: text/plain; charset=utf-8' );
-    header( 'Content-Disposition: attachment; filename="woowindow.log"' );
-    header( 'Content-Length: ' . (string) filesize( $log_file ) );
+    header( 'X-Content-Type-Options: nosniff' );
+    header( 'Content-Disposition: attachment; filename="woowindow-' . gmdate( 'Ymd-His' ) . '.log"' );
 
-    readfile( $log_file );
+    global $wpdb;
+    $table   = spp_log_table();
+    $last_id = 0;
+    do {
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        $rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, logged_at, message FROM {$table} WHERE id > %d ORDER BY id ASC LIMIT 1000", $last_id ) );
+        foreach ( (array) $rows as $row ) {
+            echo '[' . $row->logged_at . '] ' . $row->message . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- text/plain download.
+            $last_id = (int) $row->id;
+        }
+    } while ( ! empty( $rows ) );
+    exit;
+}
+
+add_action( 'admin_post_spp_clear_log', 'spp_handle_log_clear' );
+
+function spp_handle_log_clear() {
+    if ( ! current_user_can( 'manage_options' ) ) {
+        wp_die( esc_html__( 'You do not have permission to clear this log.', 'scheduled-purchasable' ), 403 );
+    }
+    check_admin_referer( 'spp_clear_log' );
+    global $wpdb;
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+    $wpdb->query( 'TRUNCATE TABLE ' . spp_log_table() );
+    wp_safe_redirect( admin_url( 'options-general.php?page=scheduled-purchasable' ) );
     exit;
 }
 
@@ -920,8 +1356,8 @@ function spp_schedule_events( $old_value, $new_value ) {
     $timezone = wp_timezone();
 
     // Parse start and end times in WordPress time zone.
-    $start_datetime = DateTime::createFromFormat( 'Y-m-d\TH:i', $start_value, $timezone );
-    $end_datetime   = DateTime::createFromFormat( 'Y-m-d\TH:i', $end_value, $timezone );
+    $start_datetime = DateTime::createFromFormat( '!Y-m-d\TH:i', $start_value, $timezone );
+    $end_datetime   = DateTime::createFromFormat( '!Y-m-d\TH:i', $end_value, $timezone );
 
     if ( ! $start_datetime || ! $end_datetime ) {
         spp_custom_log( 'Invalid start or end date; skipping scheduling.' );
@@ -942,7 +1378,7 @@ function spp_schedule_events( $old_value, $new_value ) {
     // Handle the "inside the window" case explicitly for reliability.
     if ( $start_timestamp <= $now && $end_timestamp > $now ) {
         spp_custom_log( 'Current time is within the scheduled window; applying purchasable state immediately.' );
-        spp_make_products_purchasable_or_unpurchasable( true, null, 'schedule' );
+        spp_apply_phase( 'inside', 'schedule' );
         wp_schedule_single_event( $end_timestamp, 'spp_make_products_unpurchasable' );
         spp_custom_log( 'Scheduled unpurchasable event at ' . wp_date( 'Y-m-d H:i:s', $end_timestamp ) );
         return;
@@ -951,9 +1387,15 @@ function spp_schedule_events( $old_value, $new_value ) {
     // If the window has already ended, enforce the end state.
     if ( $end_timestamp <= $now ) {
         spp_custom_log( 'Scheduled window is entirely in the past; applying unpurchasable state immediately.' );
-        spp_make_products_purchasable_or_unpurchasable( false, null, 'schedule' );
+        spp_apply_phase( 'after', 'schedule' );
         return;
     }
+
+    // Window is in the future: optionally close products until it starts.
+    if ( spp_opt_enforce_before( $new_value ) ) {
+        spp_custom_log( 'Window is in the future and before-window enforcement is on; applying unpurchasable state now.' );
+    }
+    spp_apply_phase( 'before', 'schedule' );
 
     // Schedule start event.
     if ( $start_timestamp > $now ) {
@@ -979,13 +1421,13 @@ add_action( 'spp_make_products_unpurchasable', 'spp_scheduled_make_products_unpu
 // Scheduled start event callback
 function spp_scheduled_make_products_purchasable() {
     spp_custom_log( 'Executing scheduled spp_make_products_purchasable at ' . wp_date( 'Y-m-d H:i:s' ) );
-    spp_make_products_purchasable_or_unpurchasable( true, null, 'scheduled' );
+    spp_apply_phase( 'inside', 'scheduled' );
 }
 
 // Scheduled end event callback
 function spp_scheduled_make_products_unpurchasable() {
     spp_custom_log( 'Executing scheduled spp_make_products_unpurchasable at ' . wp_date( 'Y-m-d H:i:s' ) );
-    spp_make_products_purchasable_or_unpurchasable( false, null, 'scheduled' );
+    spp_apply_phase( 'after', 'scheduled' );
 }
 
 // Filter to control purchasable status
@@ -1009,14 +1451,25 @@ function spp_control_purchasable_status( $is_purchasable, $product ) {
     $status_raw = get_post_meta( $product_id, '_spp_purchasable_status', true );
 
     if ( '' === $status_raw || null === $status_raw ) {
+        // No explicit state: a product that joined a scoped category (or was
+        // published) after the window closed must still be closed.
+        $phase = spp_get_current_phase();
+        $close = ( 'after' === $phase && spp_opt_close_late() )
+            || ( 'before' === $phase && spp_opt_enforce_before() );
+        if ( $close && spp_is_product_in_scope( $product_id ) ) {
+            return false;
+        }
         return $is_purchasable;
     }
 
     $status = strtolower( (string) $status_raw );
 
     // Support both legacy ('true'/'false') and Woo-style ('yes'/'no') values.
+    // "Open" never forces true: WooCommerce's own checks (published/viewable,
+    // has a price) must still apply, otherwise private/draft/price-less products
+    // become buyable by anyone who guesses their ID.
     if ( in_array( $status, array( 'true', 'yes', '1' ), true ) ) {
-        return true;
+        return $is_purchasable;
     } elseif ( in_array( $status, array( 'false', 'no', '0' ), true ) ) {
         return false;
     }
@@ -1055,10 +1508,7 @@ function spp_purge_litespeed_cache_targeted( $product_ids, $category_ids ) {
         if ( function_exists( 'wc_delete_product_transients' ) ) {
             wc_delete_product_transients( $product_id );
         }
-        clean_post_cache( $product_id );
-        wp_cache_delete( $product_id, 'posts' );
-        wp_cache_delete( $product_id, 'post_meta' );
-        update_meta_cache( 'post', array( $product_id ) );
+        clean_post_cache( $product_id ); // Also clears 'posts' and 'post_meta'.
 
         // WooCommerce product object cache (separate from core post cache).
         wp_cache_delete( 'product-' . $product_id, 'products' );
@@ -1076,6 +1526,22 @@ function spp_purge_litespeed_cache_targeted( $product_ids, $category_ids ) {
         return;
     }
 
+    // Large changes: one full page-cache purge is far cheaper than thousands
+    // of per-product purges (each fires ~20 hooks plus a permalink lookup).
+    $threshold = (int) apply_filters( 'spp_full_purge_threshold', 300 );
+    if ( count( $product_ids ) > $threshold ) {
+        do_action( 'litespeed_purge', '*' );
+        spp_custom_log( 'Changed ' . count( $product_ids ) . ' products (> ' . $threshold . '): purged the whole LSCache page cache once.' );
+        if ( ( wp_doing_cron() || headers_sent() ) && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+            spp_kick_litespeed_purge_queue();
+        }
+        return;
+    }
+
+    // Catalogue-wide tags: once, not once per product.
+    $purge_tag( 'product' );
+    $purge_tag( 'product_cat' );
+
     // Purge by post ID/tag when supported by LSCache.
     foreach ( $product_ids as $product_id ) {
         do_action( 'litespeed_purge_post', $product_id );
@@ -1087,7 +1553,6 @@ function spp_purge_litespeed_cache_targeted( $product_ids, $category_ids ) {
         // Purge multiple LSCache tag styles to be robust across configurations.
         $purge_tag( 'P.' . $product_id );
         $purge_tag( 'Po.' . $product_id );
-        $purge_tag( 'product' );
 
         // Purge by LSCache URL tag when possible (URL.{md5}).
         if ( $product_url ) {
@@ -1109,7 +1574,6 @@ function spp_purge_litespeed_cache_targeted( $product_ids, $category_ids ) {
         // Purge multiple LSCache term tag styles.
         $purge_tag( 'T.' . $category_id );
         $purge_tag( 'Term.' . $category_id );
-        $purge_tag( 'product_cat' );
     }
 
     // Purge the shop page by post/tag when possible.
@@ -1133,12 +1597,46 @@ function spp_purge_litespeed_cache_targeted( $product_ids, $category_ids ) {
         }
     }
 
-    // Purge LSCache object cache entries. On some installations, the UI button
-    // appears to use direct class calls rather than action hooks, so we do both.
-    spp_diag_log( 'litespeed_purge_all_object listeners: ' . (int) has_action( 'litespeed_purge_all_object' ) );
-    do_action( 'litespeed_purge_all_object' );
+    // NOTE: we deliberately do NOT fire `litespeed_purge_all_object` here. It
+    // flushes the entire Redis/Memcached object cache, which also deletes
+    // WP-Cron's `doing_cron` lock and makes wp-cron.php abort every remaining
+    // due event (e.g. the end event when start+end are both overdue). The
+    // targeted deletes above are sufficient.
+
+    // Inside WP-Cron (and other requests whose headers are already sent)
+    // LSCache cannot emit the X-LiteSpeed-Purge header; it stores the purge in
+    // a DB queue that is only sent on the *next request that reaches PHP*. On a
+    // page-cached site that can be hours away, so kick the queue now with an
+    // uncached loopback request, the same way LSCache does for WP-CLI.
+    if ( ( wp_doing_cron() || headers_sent() ) && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+        spp_kick_litespeed_purge_queue();
+    }
 
     spp_custom_log( 'Performed targeted LSCache purge for updated products/categories.' );
+}
+
+/**
+ * Deliver LSCache's stored purge queue immediately.
+ *
+ * @return void
+ */
+function spp_kick_litespeed_purge_queue() {
+    if ( class_exists( '\LiteSpeed\Core' ) && method_exists( '\LiteSpeed\Core', 'kick_purge_queue' ) ) {
+        \LiteSpeed\Core::kick_purge_queue();
+        spp_custom_log( 'Kicked LSCache purge queue via LiteSpeed\\Core::kick_purge_queue().' );
+        return;
+    }
+
+    // Older LSCache versions: any uncached request to PHP sends the queue.
+    $response = wp_remote_get(
+        admin_url( 'admin-ajax.php' ),
+        array(
+            'timeout'   => 10,
+            'blocking'  => true,
+            'sslverify' => apply_filters( 'https_local_ssl_verify', false ),
+        )
+    );
+    spp_custom_log( 'Kicked LSCache purge queue via loopback (' . ( is_wp_error( $response ) ? $response->get_error_message() : wp_remote_retrieve_response_code( $response ) ) . ').' );
 }
 
 // Helper function to get products by categories with transient caching
@@ -1154,14 +1652,26 @@ function spp_get_products_by_categories( $category_ids ) {
 
     sort( $category_ids, SORT_NUMERIC );
 
-    $transient_key = 'spp_products_' . md5( implode( '_', $category_ids ) );
-    $product_ids = get_transient( $transient_key );
+    // Apply a pending (debounced) invalidation from earlier in this request.
+    spp_flush_products_cache_if_dirty();
 
-    if ( false === $product_ids ) {
+    // The generation number is part of the key so invalidation works with any
+    // object cache backend (Redis/Memcached keep transients outside wp_options).
+    $generation    = preg_replace( '/[^A-Za-z0-9]/', '', (string) get_option( 'spp_products_cache_gen', '0' ) );
+    $transient_key = 'spp_products_' . $generation . '_' . md5( implode( '_', $category_ids ) );
+    $product_ids   = get_transient( $transient_key );
+
+    if ( false === $product_ids || ! is_array( $product_ids ) ) {
         $args = array(
-            'post_type'      => 'product',
-            'posts_per_page' => -1,
-            'fields'         => 'ids',
+            'post_type'        => 'product',
+            // Include unpublished products so they already carry the right state
+            // when they are published later. Cron runs logged-out, so WP_Query's
+            // default would be "publish" only.
+            'post_status'      => array( 'publish', 'private', 'draft', 'pending', 'future' ),
+            'posts_per_page'   => -1,
+            'fields'           => 'ids',
+            'no_found_rows'    => true,
+            'suppress_filters' => true,
             'tax_query'      => array(
                 array(
                     'taxonomy'         => 'product_cat',
@@ -1172,25 +1682,83 @@ function spp_get_products_by_categories( $category_ids ) {
             ),
         );
 
-        $query = new WP_Query( $args );
-        $product_ids = $query->posts;
+        $query       = new WP_Query( $args );
+        $product_ids = array_map( 'intval', $query->posts );
         set_transient( $transient_key, $product_ids, HOUR_IN_SECONDS );
     }
 
-    return $product_ids;
+    return array_map( 'intval', $product_ids );
 }
 
 /**
- * Clear all cached product query transients for this plugin.
+ * Is the product in one of the scheduled categories (including child categories)?
  *
- * These are stored as options with names like:
- * - _transient_spp_products_<hash>
- * - _transient_timeout_spp_products_<hash>
+ * @param int $product_id Product (parent) ID.
+ * @return bool
  */
-function spp_clear_product_transients() {
+function spp_is_product_in_scope( $product_id ) {
+    $scope = spp_get_scope_term_set();
+    if ( empty( $scope ) ) {
+        return false;
+    }
+    $term_ids = function_exists( 'wc_get_product_term_ids' )
+        ? wc_get_product_term_ids( (int) $product_id, 'product_cat' )
+        : wp_get_post_terms( (int) $product_id, 'product_cat', array( 'fields' => 'ids' ) );
+    foreach ( (array) $term_ids as $term_id ) {
+        if ( isset( $scope[ (int) $term_id ] ) ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Selected categories plus all their descendants, as a lookup set. Uses the
+ * cached term hierarchy, so it is cheap enough for the purchasable filter.
+ *
+ * @return array<int,true>
+ */
+function spp_get_scope_term_set() {
+    static $cache = array();
+    $options = spp_get_settings();
+    $cats    = isset( $options['spp_categories'] ) ? array_filter( array_map( 'absint', (array) $options['spp_categories'] ) ) : array();
+    $key     = implode( ',', $cats );
+    if ( isset( $cache[ $key ] ) ) {
+        return $cache[ $key ];
+    }
+    $set = array();
+    foreach ( $cats as $cat ) {
+        $set[ $cat ] = true;
+        $children    = get_term_children( $cat, 'product_cat' );
+        if ( ! is_wp_error( $children ) ) {
+            foreach ( $children as $child ) {
+                $set[ (int) $child ] = true;
+            }
+        }
+    }
+    $cache[ $key ] = $set;
+    return $set;
+}
+
+/**
+ * Invalidate every cached product list (works with any object cache backend,
+ * because the generation number is part of the cache key).
+ *
+ * @param bool $sweep Also delete stale rows from wp_options (only relevant
+ *                    without an external object cache; done on settings save).
+ */
+function spp_clear_product_transients( $sweep = false ) {
     global $wpdb;
 
-    if ( ! isset( $wpdb ) || ! $wpdb instanceof wpdb ) {
+    spp_products_cache_dirty( false );
+    // A unique token, not "current + 1": a request still holding an old
+    // generation would otherwise write a value another request has already
+    // used (and cached a list under), leaving that stale list in place.
+    // update_option() also updates this request's cache, so the next lookup
+    // here uses the new token.
+    update_option( 'spp_products_cache_gen', str_replace( '.', '', uniqid( '', true ) ) . wp_rand( 100, 999 ), false );
+
+    if ( ! $sweep || wp_using_ext_object_cache() || ! isset( $wpdb ) || ! $wpdb instanceof wpdb ) {
         return;
     }
 
@@ -1203,102 +1771,179 @@ function spp_clear_product_transients() {
     $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $transient_timeout_like ) );
 }
 
-// Invalidate cached product lists when product categories change.
+/**
+ * Debounce: product saves/imports only mark the list dirty; the generation is
+ * bumped once at shutdown (or right before the list is next read).
+ *
+ * @param bool|null $set true = mark dirty, false = clear, null = query.
+ * @return bool Whether the list is dirty.
+ */
+function spp_products_cache_dirty( $set = null ) {
+    static $dirty = false, $hooked = false;
+    if ( true === $set ) {
+        $dirty = true;
+        if ( ! $hooked ) {
+            $hooked = true;
+            add_action( 'shutdown', 'spp_flush_products_cache_if_dirty' );
+        }
+    } elseif ( false === $set ) {
+        $dirty = false;
+    }
+    return $dirty;
+}
+
+function spp_flush_products_cache_if_dirty() {
+    if ( spp_products_cache_dirty() ) {
+        spp_clear_product_transients();
+    }
+}
+
+// Invalidate cached product lists when a product's categories actually change.
 add_action( 'set_object_terms', 'spp_invalidate_transients_on_term_set', 10, 6 );
 
 function spp_invalidate_transients_on_term_set( $object_id, $terms, $tt_ids, $taxonomy, $append, $old_tt_ids ) {
-    if ( 'product_cat' !== $taxonomy ) {
+    if ( 'product_cat' !== $taxonomy || 'product' !== get_post_type( (int) $object_id ) ) {
         return;
     }
-
-    if ( 'product' !== get_post_type( (int) $object_id ) ) {
+    $new = array_map( 'intval', (array) $tt_ids );
+    $old = array_map( 'intval', (array) $old_tt_ids );
+    sort( $new );
+    sort( $old );
+    if ( $new === $old ) {
         return;
     }
-
-    spp_clear_product_transients();
-    spp_custom_log( 'Cleared product transients after product_cat term set for product ID ' . (int) $object_id . '.' );
+    spp_products_cache_dirty( true );
 }
 
-// Invalidate cached product lists when products are saved.
-add_action( 'save_post_product', 'spp_invalidate_transients_on_product_save', 10, 3 );
+// Invalidate when a product enters/leaves the statuses the list covers.
+add_action( 'transition_post_status', 'spp_invalidate_transients_on_status_change', 10, 3 );
 
-function spp_invalidate_transients_on_product_save( $post_id, $post, $update ) {
-    if ( wp_is_post_autosave( $post_id ) || wp_is_post_revision( $post_id ) ) {
+function spp_invalidate_transients_on_status_change( $new_status, $old_status, $post ) {
+    if ( $new_status === $old_status || ! $post instanceof WP_Post || 'product' !== $post->post_type ) {
         return;
     }
+    spp_products_cache_dirty( true );
+}
 
-    spp_clear_product_transients();
-    spp_custom_log( 'Cleared product transients after saving product ID ' . (int) $post_id . '.' );
+/*
+ * Logging.
+ *
+ * Log lines are stored in a dedicated database table, never in a file, so
+ * there is no URL that can serve them (nginx ignores .htaccess, uploads are
+ * public, and scanners probe for *.log). They can only be read through the
+ * capability- and nonce-checked download on the settings page.
+ */
+
+define( 'SPP_DB_VERSION', '2' );
+define( 'SPP_LOG_MAX_ROWS', 5000 );
+
+function spp_log_table() {
+    global $wpdb;
+    return $wpdb->prefix . 'spp_log';
+}
+
+/**
+ * Create/upgrade the log table and remove the legacy web-accessible log files.
+ */
+function spp_maybe_install() {
+    if ( SPP_DB_VERSION === get_option( 'spp_db_version' ) ) {
+        return;
+    }
+    global $wpdb;
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    $table   = spp_log_table();
+    $charset = $wpdb->get_charset_collate();
+    dbDelta(
+        "CREATE TABLE {$table} (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            logged_at datetime NOT NULL,
+            message text NOT NULL,
+            PRIMARY KEY  (id)
+        ) {$charset};"
+    );
+    spp_remove_legacy_log_files();
+    update_option( 'spp_db_version', SPP_DB_VERSION, true );
+}
+add_action( 'admin_init', 'spp_maybe_install', 5 );
+
+/**
+ * Versions <= 1.11 wrote logs to wp-content/uploads/spp-logs/. Delete them.
+ */
+function spp_remove_legacy_log_files() {
+    $uploads = wp_upload_dir( null, false );
+    if ( empty( $uploads['basedir'] ) ) {
+        return;
+    }
+    $dir = trailingslashit( $uploads['basedir'] ) . 'spp-logs';
+    if ( ! is_dir( $dir ) ) {
+        return;
+    }
+    foreach ( (array) glob( $dir . '/{,.}*', GLOB_BRACE ) as $file ) {
+        if ( is_file( $file ) ) {
+            @unlink( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+        }
+    }
+    @rmdir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 }
 
 // Custom logging function
 function spp_custom_log( $message ) {
     $options = spp_get_settings();
     $enabled = isset( $options['spp_enable_logging'] ) ? (int) $options['spp_enable_logging'] : 0;
+    if ( 1 !== $enabled ) {
+        return;
+    }
 
-    // Check if logging is enabled
-    if ( 1 === $enabled ) {
-        $log_dir  = spp_get_log_dir();
-        $log_file = spp_get_log_file_path();
+    global $wpdb;
+    spp_maybe_install(); // First log line after an upgrade may come from cron.
 
-        if ( ! is_string( $log_dir ) || '' === $log_dir || ! wp_mkdir_p( $log_dir ) ) {
-            error_log( '[scheduled-purchasable] Failed to create log directory: ' . $log_dir ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-            return;
-        }
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
+    $ok = $wpdb->insert(
+        spp_log_table(),
+        array(
+            'logged_at' => current_time( 'mysql' ),
+            'message'   => substr( (string) $message, 0, 2000 ),
+        ),
+        array( '%s', '%s' )
+    );
+    if ( false === $ok ) {
+        error_log( '[scheduled-purchasable] Failed to write log entry.' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+        return;
+    }
 
-        // Reduce the chance of direct access on Apache-based hosts.
-        $htaccess_path = trailingslashit( $log_dir ) . '.htaccess';
-        if ( ! file_exists( $htaccess_path ) ) {
-            file_put_contents( $htaccess_path, "Deny from all\n", LOCK_EX );
-        }
+    // Hard cap on the table size: every 100th row, drop everything older than
+    // the newest SPP_LOG_MAX_ROWS (a primary-key range delete). The table can
+    // therefore never exceed SPP_LOG_MAX_ROWS + 100 rows x 2000 bytes, no
+    // matter what triggers the writes.
+    if ( 0 === ( (int) $wpdb->insert_id % 100 ) ) {
+        spp_prune_log( (int) $wpdb->insert_id );
+    }
+}
 
-        // Prevent directory listing.
-        $index_path = trailingslashit( $log_dir ) . 'index.php';
-        if ( ! file_exists( $index_path ) ) {
-            file_put_contents( $index_path, "<?php\n// Silence is golden.\n", LOCK_EX );
-        }
-
-        // Simple rotation: keep the main log under ~5MB.
-        if ( is_string( $log_file ) && '' !== $log_file && file_exists( $log_file ) && filesize( $log_file ) > 5 * MB_IN_BYTES ) {
-            $rotated = trailingslashit( $log_dir ) . 'spp-' . wp_hash( 'spp_log_salt' ) . '-' . wp_date( 'Ymd-His' ) . '.log';
-            @rename( $log_file, $rotated );
-        }
-
-        // Create a timestamp using WordPress time zone.
-        $time_stamp = wp_date( 'Y-m-d H:i:s' );
-
-        // Format the log message.
-        $log_message = '[' . $time_stamp . '] ' . $message . PHP_EOL;
-
-        // Append the log message to the log file.
-        $result = ( is_string( $log_file ) && '' !== $log_file )
-            ? file_put_contents( $log_file, $log_message, FILE_APPEND | LOCK_EX )
-            : false;
-
-        if ( false === $result ) {
-            error_log( '[scheduled-purchasable] Failed to write to log file: ' . $log_file ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-        }
+function spp_prune_log( $max_id = 0 ) {
+    global $wpdb;
+    $table = spp_log_table();
+    if ( $max_id < 1 ) {
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        $max_id = (int) $wpdb->get_var( "SELECT MAX(id) FROM {$table}" );
+    }
+    if ( $max_id > SPP_LOG_MAX_ROWS ) {
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        $wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE id <= %d", $max_id - SPP_LOG_MAX_ROWS ) );
     }
 }
 
 /**
- * Get the log directory path.
- *
- * @return string
+ * Number of stored log entries (0 if the table does not exist yet).
  */
-function spp_get_log_dir() {
-    $uploads = wp_upload_dir();
-    return trailingslashit( $uploads['basedir'] ) . 'spp-logs';
-}
-
-/**
- * Get the salted log file path.
- *
- * @return string
- */
-function spp_get_log_file_path() {
-    $log_dir = spp_get_log_dir();
-    return trailingslashit( $log_dir ) . 'spp-' . wp_hash( 'spp_log_salt' ) . '.log';
+function spp_log_count() {
+    global $wpdb;
+    $table = spp_log_table();
+    $wpdb->suppress_errors( true );
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+    $count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table}" );
+    $wpdb->suppress_errors( false );
+    return $count;
 }
 
 // Activation and deactivation hooks
@@ -1306,6 +1951,8 @@ register_activation_hook( __FILE__, 'spp_plugin_activate' );
 register_deactivation_hook( __FILE__, 'spp_plugin_deactivate' );
 
 function spp_plugin_activate() {
+    spp_maybe_install();
+
     if ( ! spp_is_woocommerce_active() ) {
         return;
     }
@@ -1317,7 +1964,13 @@ function spp_plugin_activate() {
         $products = spp_get_products_by_categories( $category_ids );
         spp_purge_litespeed_cache_targeted( $products, $category_ids );
     }
-    spp_custom_log( 'Plugin activated and cache purged.' );
+
+    // Deactivation clears the cron events; restore them for the saved window
+    // and catch up if a boundary passed while the plugin was inactive.
+    spp_sync_cron_events();
+    spp_reconcile();
+
+    spp_custom_log( 'Plugin activated, cache purged and schedule restored.' );
 }
 
 function spp_plugin_deactivate() {
