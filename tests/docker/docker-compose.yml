@@ -1,0 +1,36 @@
+# Disposable OpenLiteSpeed + WordPress + WooCommerce + LSCache test stack.
+# Usage: see tests/README.md (or just run tests/run.sh).
+name: woowindow-test
+
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: wp
+      MARIADB_USER: wp
+      MARIADB_PASSWORD: wp
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      retries: 40
+    tmpfs:
+      - /var/lib/mysql
+
+  redis:
+    image: redis:7-alpine
+
+  memcached:
+    image: memcached:1.6-alpine
+
+  web:
+    image: litespeedtech/openlitespeed:1.9.4-lsphp83
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${WOOWINDOW_TEST_PORT:-8089}:80"
+    volumes:
+      - ../../plugins/woo_unpurchasable_scheduler:/plugin-src:ro
+      - ../integration:/tests:ro
+      - ./:/docker:ro

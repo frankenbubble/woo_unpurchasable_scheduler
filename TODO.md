@@ -1,18 +1,9 @@
 # TODO
 
-## Investigate Memcached + LiteSpeed Object Cache
-Observed during real-world production testing on January 27, 2026:
-- With LiteSpeed Object Cache set to Memcached, frontend HTML often remained stale even when backend state changed correctly.
-- The same purge logic behaved reliably once LiteSpeed Object Cache was switched to Redis.
+## Resolved: Memcached + LiteSpeed Object Cache staleness (2026-01-27 observation)
+The stale frontend HTML was reproduced in `tests/` and traced to three plugin bugs; see "LiteSpeed Cache Note" in the README. All are covered by tests in all three object-cache modes (none, Redis, Memcached).
 
-Working theories to validate:
-- LiteSpeed's Memcached drop-in may behave differently under WP-CLI vs web requests (e.g., different prefixes, DB/config, or a no-op flush in CLI).
-- LiteSpeed may use async signaling or server-side hooks that do not run the same way under WP-CLI.
-- Memcached mode may be using different key prefixes or cache groups than Redis mode.
-- The Memcached drop-in may not fully clear WooCommerce product object caches or relevant groups.
-
-Potential next diagnostics:
-1. Inspect `wp-content/object-cache.php` and LiteSpeed's object cache library for Memcached-specific behavior and WP-CLI branches.
-2. Compare cache keys/prefixes between WP-CLI and HTTP context (e.g., by logging/prefix inspection or temporary debug endpoints).
-3. Confirm whether LiteSpeed Memcached mode flushes the same backend as the web server sees.
-4. If needed, add a temporary authenticated HTTP "flush object cache" endpoint to trigger purges in HTTP context instead of WP-CLI.
+## Possible future work (from performance review, not yet needed)
+- Process very large scopes (10k+ products) in resumable cron batches instead of one request. Today a single start/end run writes only changed products and switches to one full page-cache purge above 300 products, but it still runs in one PHP request.
+- Show a "applying in background" notice instead of doing heavy work inside the settings-save request.
+- Immediate Actions: show an error when nothing is ticked (it currently falls back to the saved categories), and redirect after POST.
